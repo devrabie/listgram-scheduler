@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Execution Logs</title>
+    <style>
+        table { border-collapse: collapse; width: 100%; }
+        th, td { border: 1px solid black; padding: 8px; text-align: left; }
+        th { background-color: #f2f2f2; }
+        a { margin-right: 10px; }
+    </style>
+</head>
+<body>
+<h1>Execution Logs</h1>
+<a href="/">Logs</a>
+<a href="/stats">Stats</a>
+<table>
+    <tr>
+        <th>ID</th>
+        <th>Command</th>
+        <th>Bot ID</th>
+        <th>Status</th>
+        <th>Execution Time</th>
+        <th>Duration (s)</th>
+        <th>Error Message</th>
+    </tr>
+    {% for log in logs %}
+    <tr>
+        <td>{{ log.id }}</td>
+        <td>{{ log.command }}</td>
+        <td>{{ log.idbot }}</td>
+        <td>{{ log.status }}</td>
+        <td>{{ log.execution_time }}</td>
+        <td>{{ log.duration }}</td>
+        <td>{{ log.error_message or '' }}</td>
+    </tr>
+    {% endfor %}
+</table>
+</body>
+</html>

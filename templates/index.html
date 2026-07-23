@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Bot Statistics</title>
+    <style>
+        table { border-collapse: collapse; width: 100%; }
+        th, td { border: 1px solid black; padding: 8px; text-align: left; }
+        th { background-color: #f2f2f2; }
+    </style>
+</head>
+<body>
+<h1>Bot Statistics</h1>
+<table>
+    <tr>
+        <th>Bot ID</th>
+        <th>Command</th>
+        <th>Success Count</th>
+        <th>Failure Count</th>
+        <th>Total Duration (s)</th>
+        <th>Last Execution</th>
+    </tr>
+    {% for stat in stats %}
+    <tr>
+        <td>{{ stat.idbot }}</td>
+        <td>{{ stat.command }}</td>
+        <td>{{ stat.success_count }}</td>
+        <td>{{ stat.failure_count }}</td>
+        <td>{{ stat.total_duration }}</td>
+        <td>{{ stat.last_execution }}</td>
+    </tr>
+    {% endfor %}
+</table>
+</body>
+</html>
