@@ -9,11 +9,18 @@ from dotenv import load_dotenv
 # -------------------------------------------------
 
 load_dotenv()
+
+_db_user = os.getenv('DB_USER', '')
+_db_password = os.getenv('DB_PASSWORD', '')
+_db_name = os.getenv('DB_NAME', os.getenv('DB_DATABASE', ''))
+if not _db_user or not _db_password or not _db_name:
+    raise RuntimeError('DB_USER, DB_PASSWORD, and DB_NAME must be set')
+
 DB_CONFIG = {
-    'host': os.getenv('DB_HOST', '158.220.123.1'),
-    'user': os.getenv('DB_USER', 'Drlistat_bot'),
-    'password': os.getenv('DB_PASSWORD', 'jsa(vsE(qKLbP7VX'),
-    'database': os.getenv('DB_NAME', 'Drlistat_bot')
+    'host': os.getenv('DB_HOST', '127.0.0.1'),
+    'user': _db_user,
+    'password': _db_password,
+    'database': _db_name,
 }
 
 # قائمة المناطق الزمنية وأسماؤها المختصرة والكاملة

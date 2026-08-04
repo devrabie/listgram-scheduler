@@ -2,7 +2,7 @@ import mysql.connector
 from mysql.connector import pooling
 from datetime import datetime
 import logging
-from config import DB_CONFIG
+from config import DB_CONFIG, FACTORY_QUEUE_TABLES
 
 logging.basicConfig(
     level=logging.INFO,
@@ -11,6 +11,10 @@ logging.basicConfig(
         logging.StreamHandler()
     ]
 )
+
+# Allowed queue tables — never interpolate untrusted names into SQL.
+ALLOWED_TASK_TABLES = frozenset({'ext_tim', *FACTORY_QUEUE_TABLES})
+
 
 class Database:
     def __init__(self):
@@ -37,67 +41,167 @@ class Database:
             logging.error(f"Error getting connection from pool: {str(e)}")
             raise
 
-    def fetch_tasks(self, command_type):
+    def close(self):
+        """No-op placeholder for shutdown compatibility (pooled connections)."""
+        logging.info("Database pool shutdown requested (connections returned to pool).")
+
+    def _ext_tim_query(self, command_type: str):
+        """Return (sql, params) for ext_tim fetches. Parameterized — no f-string values."""
+        if command_type == 'publish':
+            return (
+                "SELECT * FROM ext_tim WHERE command LIKE %s OR command = %s OR command = %s "
+                "ORDER BY Count ASC LIMIT 30",
+                ('نشر%', 'انشر', 'مسح رد'),
+            )
+        if command_type == 'spy':
+            return (
+                "SELECT * FROM ext_tim WHERE command = %s ORDER BY Count ASC LIMIT 7",
+                ('spy',),
+            )
+        if command_type == 'lift':
+            return (
+                "SELECT * FROM ext_tim WHERE command = %s ORDER BY Count ASC LIMIT 7",
+                ('lift',),
+            )
+        if command_type == 'build':
+            return (
+                "SELECT * FROM `ext_tim` WHERE command LIKE %s OR command LIKE %s OR command LIKE %s "
+                "OR command LIKE %s OR command LIKE %s OR command LIKE %s OR command LIKE %s "
+                "OR command LIKE %s OR command LIKE %s OR command LIKE %s "
+                "ORDER BY `Count` DESC LIMIT 10",
+                (
+                    '%انشاء%', '%جهتين%', '%تنازلي%', '%تصاعدي%', '%متوسط%',
+                    '%قنوات%', '%تحديث%', '%تقرير.الزيادة%', '%عشوائي%', '%ايقاف%',
+                ),
+            )
+        if command_type == 'Check':
+            return (
+                "SELECT * FROM ext_tim WHERE command LIKE %s ORDER BY updated_at ASC LIMIT 10",
+                ('فحص%',),
+            )
+        if command_type == 'Delist':
+            return (
+                "SELECT * FROM ext_tim WHERE command IN (%s, %s, %s, %s) ORDER BY Count ASC LIMIT 15",
+                ('احذف', 'احذف ', ' احذف', 'حذف'),
+            )
+        if command_type == 'Opn':
+            return (
+                "SELECT * FROM ext_tim WHERE command = %s OR command LIKE %s OR command LIKE %s "
+                "OR command LIKE %s ORDER BY updated_at ASC LIMIT 15",
+                ('توقف', '%ابدا%', '%توقف%', '%ايقاف%'),
+            )
+        if command_type == 'Report':
+            return (
+                "SELECT * FROM ext_tim WHERE command = %s ORDER BY updated_at ASC LIMIT 30",
+                ('Report',),
+            )
+        if command_type == 'Seditor':
+            return (
+                "SELECT * FROM ext_tim WHERE command LIKE %s OR command = %s "
+                "ORDER BY updated_at ASC LIMIT 10",
+                ('%تعديل%', 'Members'),
+            )
+        if command_type == 'Sre':
+            return (
+                "SELECT * FROM ext_tim WHERE command LIKE %s ORDER BY updated_at ASC LIMIT 10",
+                ('%Sre%',),
+            )
+        if command_type == 'Sndpost':
+            return (
+                "SELECT * FROM ext_tim WHERE command LIKE %s ORDER BY updated_at ASC LIMIT 10",
+                ('%ارسال%',),
+            )
+        if command_type == 'DelPost':
+            return (
+                "SELECT * FROM ext_tim WHERE command LIKE %s AND command <> %s AND command <> %s "
+                "AND command <> %s ORDER BY `updated_at` ASC LIMIT 10",
+                ('%احذف%', 'احذف كل المنشورات', 'احذف', 'احذف '),
+            )
+        if command_type == 'DeleteAll':
+            return (
+                "SELECT * FROM `ext_tim` WHERE command IN (%s, %s, %s) ORDER BY `updated_at` ASC LIMIT 10",
+                ('احذف كل المنشورات', 'حذف.الكل', 'حذف.الكل '),
+            )
+        if command_type == 'ResendList':
+            return (
+                "SELECT * FROM `ext_tim` WHERE command IN (%s, %s) ORDER BY `Count` ASC LIMIT 7",
+                ('رفع', 'رفع '),
+            )
+        if command_type == 'Resend':
+            return (
+                "SELECT * FROM `ext_tim` WHERE (command LIKE %s OR command LIKE %s) "
+                "AND command NOT IN (%s, %s, %s) ORDER BY `updated_at` ASC LIMIT 10",
+                ('%ارفع%', '%رفع%', 'رفع', 'رفع ', ' رفع'),
+            )
+        # Factory-style command names that may land in ext_tim
+        if command_type in ('Slist', 'Slistup', 'Spost1', 'Sandlist', 'Sandlistup', 'Lift', 'Deletelist'):
+            return (
+                "SELECT * FROM ext_tim WHERE command = %s ORDER BY updated_at ASC LIMIT 15",
+                (command_type,),
+            )
+        return (
+            "SELECT * FROM ext_tim WHERE command = %s ORDER BY Count ASC LIMIT 30",
+            (command_type,),
+        )
+
+    def fetch_tasks(self, command_type, table='ext_tim'):
+        if table not in ALLOWED_TASK_TABLES:
+            logging.error(f"Refusing fetch from disallowed table: {table}")
+            return []
+
         connection = None
         try:
             connection = self.get_connection()
             cursor = connection.cursor(dictionary=True)
-            if command_type == 'publish':
-                query = "SELECT * FROM ext_tim WHERE command LIKE 'نشر%' OR command = 'انشر' OR command = 'مسح رد' ORDER BY Count ASC LIMIT 30"
-            elif command_type == 'spy':
-                query = "SELECT * FROM ext_tim WHERE command = 'spy' ORDER BY Count ASC LIMIT 7"
-            elif command_type == 'lift':
-                query = "SELECT * FROM ext_tim WHERE command = 'lift' ORDER BY Count ASC LIMIT 7"
-            elif command_type == 'build':
-                query = "SELECT * FROM `ext_tim` WHERE command LIKE '%انشاء%' OR command LIKE '%جهتين%' OR command LIKE '%تنازلي%' OR command LIKE '%تصاعدي%' OR command LIKE '%متوسط%' OR command LIKE '%قنوات%' OR command LIKE '%تحديث%' OR command LIKE '%تقرير.الزيادة%' OR command LIKE '%تقرير.الزيادة%' OR command LIKE '%عشوائي%' OR command LIKE '%ايقاف%' ORDER BY `Count` DESC LIMIT 10"
-            elif command_type == 'Check':
-                query = "SELECT * FROM ext_tim WHERE command LIKE 'فحص%' ORDER BY updated_at ASC LIMIT 10"
-            elif command_type == 'Delist':
-                query = "SELECT * FROM ext_tim WHERE command = 'احذف' OR command = 'احذف ' OR command = ' احذف' OR command = 'حذف' ORDER BY Count ASC LIMIT 15"
-            elif command_type == 'Opn':
-                query = "SELECT * FROM ext_tim WHERE command = 'توقف' OR command LIKE '%ابدا%' OR command LIKE '%توقف%' OR command LIKE '%ايقاف%' ORDER BY updated_at ASC LIMIT 15"
-            elif command_type == 'Report':
-                query = "SELECT * FROM ext_tim WHERE command = 'Report' ORDER BY updated_at ASC LIMIT 30"
-            elif command_type == 'Seditor':
-                query = "SELECT * FROM ext_tim WHERE command LIKE '%تعديل%' OR command = 'Members' ORDER BY updated_at ASC LIMIT 10"
-            # sndpost
-            elif command_type == 'Sre':
-               query = "SELECT * FROM ext_tim WHERE command LIKE '%Sre%' ORDER BY updated_at ASC LIMIT 10"
-            elif command_type == 'Sndpost':
-               query = "SELECT * FROM ext_tim WHERE command LIKE 'ارسال%' OR command LIKE '%ارسال%' ORDER BY updated_at ASC LIMIT 10"
-            elif command_type == 'DelPost':
-                query = "SELECT * FROM ext_tim WHERE command LIKE '%احذف%' and command <> 'احذف كل المنشورات' and command <> 'احذف' and command <> 'احذف ' ORDER BY `ext_tim`.`updated_at`ASC LIMIT 10"
-            elif command_type == 'DeleteAll':
-                query = "SELECT * FROM `ext_tim`  WHERE  command = 'احذف كل المنشورات' OR command = 'حذف.الكل' OR command = 'حذف.الكل '  ORDER BY `updated_at` ASC LIMIT 10"
-            elif command_type == 'ResendList':
-                query = "SELECT * FROM `ext_tim`  WHERE command = 'رفع' or command = 'رفع ' ORDER BY `Count` ASC LIMIT 7"
-            elif command_type == 'Resend':
-                query = "SELECT * FROM `ext_tim`  WHERE (command  LIKE  '%ارفع%' OR command LIKE '%رفع%') AND command NOT IN ('رفع', 'رفع ', ' رفع') ORDER BY `updated_at` ASC LIMIT 10"
+
+            if table == 'ext_tim':
+                query, params = self._ext_tim_query(command_type)
+            elif command_type == 'factory_all':
+                # Drain mixed factory queue rows (legacy BotFactory fan-out)
+                query = (
+                    f"SELECT * FROM `{table}` ORDER BY `updated_at` ASC LIMIT 15"
+                )
+                params = ()
+            elif command_type == 'factory_misc':
+                query = (
+                    f"SELECT * FROM `{table}` WHERE command NOT IN (%s, %s, %s) "
+                    f"ORDER BY `updated_at` ASC LIMIT 10"
+                )
+                params = ('Slist', 'Slistup', 'Spost1')
             else:
-                query = f"SELECT * FROM ext_tim WHERE command = '{command_type}' ORDER BY Count ASC LIMIT 30"
-            cursor.execute(query)
+                query = (
+                    f"SELECT * FROM `{table}` WHERE command = %s "
+                    f"ORDER BY `updated_at` ASC LIMIT 10"
+                )
+                params = (command_type,)
+
+            cursor.execute(query, params)
             tasks = cursor.fetchall()
             cursor.close()
-            logging.info(f"Fetched {len(tasks)} tasks for {command_type}")
+            logging.info(f"Fetched {len(tasks)} tasks for {command_type} from {table}")
             return tasks
         except mysql.connector.Error as e:
-            logging.error(f"Error fetching tasks for {command_type}: {str(e)}")
+            logging.error(f"Error fetching tasks for {command_type} from {table}: {str(e)}")
             return []
         finally:
             if connection and connection.is_connected():
                 connection.close()
 
-    def delete_task(self, task_id):
+    def delete_task(self, task_id, table='ext_tim'):
+        if table not in ALLOWED_TASK_TABLES:
+            logging.error(f"Refusing delete from disallowed table: {table}")
+            return
+
         connection = None
         try:
             connection = self.get_connection()
             cursor = connection.cursor()
-            cursor.execute("DELETE FROM ext_tim WHERE id = %s", (task_id,))
+            cursor.execute(f"DELETE FROM `{table}` WHERE id = %s", (task_id,))
             connection.commit()
             cursor.close()
-            logging.info(f"Task {task_id} deleted successfully.")
+            logging.info(f"Task {task_id} deleted successfully from {table}.")
         except mysql.connector.Error as e:
-            logging.error(f"Error deleting task {task_id}: {str(e)}")
+            logging.error(f"Error deleting task {task_id} from {table}: {str(e)}")
         finally:
             if connection and connection.is_connected():
                 connection.close()
@@ -109,7 +213,7 @@ class Database:
             cursor = connection.cursor()
             query = """
                     INSERT INTO execution_logs (command, idbot, status, execution_time, duration, error_message)
-                    VALUES (%s, %s, %s, %s, %s, %s) \
+                    VALUES (%s, %s, %s, %s, %s, %s)
                     """
             cursor.execute(query, (command, idbot, status, datetime.now(), duration, error_message))
             connection.commit()
@@ -126,7 +230,6 @@ class Database:
         try:
             connection = self.get_connection()
             cursor = connection.cursor()
-            # تحديث الإحصائيات أو إنشاء سجل جديد
             query = """
                     INSERT INTO bot_stats (idbot, command, success_count, failure_count, total_duration, last_execution)
                     VALUES (%s, %s, %s, %s, %s, %s)
@@ -134,7 +237,7 @@ class Database:
                                              success_count = success_count + %s,
                                              failure_count = failure_count + %s,
                                              total_duration = total_duration + %s,
-                                             last_execution = %s \
+                                             last_execution = %s
                     """
             success = 1 if status == 'success' else 0
             failure = 1 if status == 'failed' else 0

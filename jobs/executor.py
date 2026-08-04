@@ -1,12 +1,21 @@
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from tenacity import retry, stop_after_attempt, wait_fixed
 import requests
 import time
 import logging
-import threading  # <== أضفنا هذا
+import threading
+from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
 
 from utils.database import Database
 from utils.telegram import Telegram
+from config import (
+    CRON_SECRET,
+    CRON_URL_TEMPLATES,
+    HTTP_TIMEOUT,
+    HTTP_CONNECT_TIMEOUT,
+    MAX_CONCURRENT_TASKS,
+    FACTORY_QUEUE_TABLES,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -14,43 +23,74 @@ logging.basicConfig(
     handlers=[logging.StreamHandler()]
 )
 
+
+def resolve_command_type(command: str) -> str:
+    """Map a raw queue command string to a cron URL template key."""
+    cmd = (command or '').strip()
+    if cmd in ('Slist', 'Sandlist', 'انشر') or cmd.startswith('نشر'):
+        return 'publish'
+    if cmd in ('spy',):
+        return 'spy'
+    if cmd in ('lift', 'Lift', 'رفع', 'رفع '):
+        return 'lift'
+    if cmd in ('Spost1',) or 'ارسال' in cmd:
+        return 'sndpost'
+    return 'default'
+
+
 class Executor:
     def __init__(self):
         try:
             self.db = Database()
             self.telegram = Telegram()
-            self.max_concurrent_tasks = 5
-            self.semaphore = threading.Semaphore(self.max_concurrent_tasks)  # <== هنا
+            self.max_concurrent_tasks = MAX_CONCURRENT_TASKS
+            self.semaphore = threading.Semaphore(self.max_concurrent_tasks)
             self.executor = ThreadPoolExecutor(max_workers=self.max_concurrent_tasks)
-            self.command_urls = {
-                'publish': 'https://snd.listgram.org/LestaSrc/dev/{idbot}/cron.php?Command={command}&update_id={id}',
-                'spy': 'https://spy.listgram.org/LestaSrc/dev/{idbot}/cron.php?Command={command}&update_id={id}',
-                'lift': 'https://lift.listgram.org/LestaSrc/dev/{idbot}/cron.php?Command={command}&update_id={id}',
-                'sndpost': 'https://sndpost.listgram.org/LestaSrc/dev/{idbot}/cron.php?Command={command}&update_id={id}',
-                'default': 'https://cron.listgram.org/LestaSrc/dev/{idbot}/cron.php?Command={command}&update_id={id}'
-            }
+            self.command_urls = CRON_URL_TEMPLATES
             self.last_cleanup = time.time()
             logging.info("Executor initialized with database and Telegram.")
         except Exception as e:
             logging.error(f"Failed to initialize Executor: {str(e)}")
             raise
 
+    def _build_url(self, url_template: str, idbot, command, task_id) -> str:
+        url = url_template.format(idbot=idbot, command=command, id=task_id)
+        if CRON_SECRET:
+            parts = urlparse(url)
+            query = parse_qs(parts.query, keep_blank_values=True)
+            query['cron_secret'] = [CRON_SECRET]
+            # Flatten for urlencode
+            flat = []
+            for key, values in query.items():
+                for value in values:
+                    flat.append((key, value))
+            url = urlunparse(parts._replace(query=urlencode(flat)))
+        return url
+
     @retry(stop=stop_after_attempt(3), wait=wait_fixed(2))
-    def execute_command(self, task, command_type):
-        with self.semaphore:  # <== أهم تعديل هنا
+    def execute_command(self, task, command_type, table='ext_tim'):
+        with self.semaphore:
             start_time = time.time()
-            id, idbot, command = task['id'], task['idbot'], task['command']
+            task_id, idbot, command = task['id'], task['idbot'], task['command']
             try:
-                url_template = self.command_urls.get(command_type, self.command_urls['default'])
-                url = url_template.format(idbot=idbot, command=command, id=id)
-                logging.info(f"Starting execution of command: {command} for bot {idbot} at {url}")
-                response = requests.post(url, timeout=10)
+                url_key = command_type if command_type in self.command_urls else resolve_command_type(command)
+                if url_key not in self.command_urls:
+                    url_key = 'default'
+                url_template = self.command_urls.get(url_key, self.command_urls['default'])
+                url = self._build_url(url_template, idbot, command, task_id)
+                logging.info(f"Starting execution of command: {command} for bot {idbot} at {url.split('cron_secret=')[0]}…")
+                response = requests.post(
+                    url,
+                    timeout=(HTTP_CONNECT_TIMEOUT, HTTP_TIMEOUT),
+                )
                 if response.status_code == 200:
-                    self.db.delete_task(id)
+                    self.db.delete_task(task_id, table=table)
                     duration = time.time() - start_time
                     self.db.log_execution(command, idbot, 'success', duration)
                     self.db.update_bot_stats(command, idbot, 'success', duration)
-                    logging.info(f"Command {command} for bot {idbot} executed successfully. Duration: {duration:.2f}s")
+                    logging.info(
+                        f"Command {command} for bot {idbot} executed successfully. Duration: {duration:.2f}s"
+                    )
                 else:
                     raise Exception(f"HTTP error {response.status_code}")
             except Exception as e:
@@ -58,41 +98,80 @@ class Executor:
                 error_message = str(e)
                 self.db.log_execution(command, idbot, 'failed', duration, error_message)
                 self.db.update_bot_stats(command, idbot, 'failed', duration)
-                logging.error(f"Error executing {command} for bot {idbot}: {error_message}. Duration: {duration:.2f}s")
-                self.telegram.send_message(f"Critical error: {command} for {idbot} failed: {error_message}")
+                logging.error(
+                    f"Error executing {command} for bot {idbot}: {error_message}. Duration: {duration:.2f}s"
+                )
+                self.telegram.send_message(
+                    f"Critical error: {command} for {idbot} failed: {error_message}"
+                )
                 raise
 
-    def process_queue(self):
-        command_types = ['spy', 'lift', 'build', 'Check', 'Delist', 'Opn', 'Report', 'Seditor','Sndpost', 'DelPost', 'Resend', 'publish', 'Sre', 'DeleteAll', 'ResendList']
-        futures = []
+    def _submit_batch(self, tasks, command_type, table='ext_tim'):
+        if not tasks:
+            return
+        logging.info(f"Processing {len(tasks)} tasks for {command_type} from {table}")
+        future_map = {
+            self.executor.submit(self.execute_command, task, command_type, table): task
+            for task in tasks
+        }
+        for future in as_completed(future_map):
+            task = future_map[future]
+            try:
+                future.result()
+            except Exception as e:
+                # After tenacity retries exhausted — drop task to avoid permanent stuck queue
+                self.db.delete_task(task['id'], table=table)
+                logging.info(
+                    f"Deleted failed task {task['id']} for bot {task['idbot']} "
+                    f"from {table} after retries: {e}"
+                )
+                self.telegram.send_message(
+                    f"Deleted task {task['id']} for bot {task['idbot']} "
+                    f"from {table} after repeated failures: {e}"
+                )
+        logging.info(f"Completed processing tasks for {command_type} from {table}")
+
+    def process_ext_tim_queue(self):
+        command_types = [
+            'spy', 'lift', 'build', 'Check', 'Delist', 'Opn', 'Report', 'Seditor',
+            'Sndpost', 'DelPost', 'Resend', 'publish', 'Sre', 'DeleteAll', 'ResendList',
+            # Factory / list-bot command names that may be queued in ext_tim
+            'Slist', 'Slistup', 'Spost1', 'Sandlist', 'Sandlistup', 'Lift', 'Deletelist',
+        ]
         for command_type in command_types:
             try:
-                tasks = self.db.fetch_tasks(command_type)
-                if tasks:
-                    logging.info(f"Processing {len(tasks)} tasks for {command_type}")
-                    for task in tasks:
-                        logging.debug(f"Submitting task: {task['command']} for bot {task['idbot']}")
-                        future = self.executor.submit(self.execute_command, task, command_type)
-                        futures.append(future)
-                    for future in futures:
-                        try:
-                            future.result()
-                        except Exception as e:
-                            task = tasks[futures.index(future)]
-                            self.db.delete_task(task['id'])
-                            logging.info(f"Deleted failed task {task['id']} for bot {task['idbot']} after retries")
-                            self.telegram.send_message(
-                                f"Deleted task {task['id']} for bot {task['idbot']} after repeated failures: {str(e)}"
-                            )
-                    futures.clear()
-                    logging.info(f"Completed processing tasks for {command_type}")
-                else:
-                    logging.info(f"No tasks found for {command_type}")
+                tasks = self.db.fetch_tasks(command_type, table='ext_tim')
+                self._submit_batch(tasks, command_type, table='ext_tim')
             except Exception as e:
-                logging.error(f"Error processing tasks for {command_type}: {str(e)}")
+                logging.error(f"Error processing ext_tim tasks for {command_type}: {str(e)}")
+
+    def process_factory_queues(self):
+        """
+        Drain BotFactory tables previously handled by PHP Upext*/Uextpro* heduled().
+        Writers (e.g. SndClaas::dbext_up) still insert into ext_up / ext_up_pro.
+        """
+        factory_slices = [
+            ('Slist', 'publish'),
+            ('Slistup', 'default'),
+            ('Spost1', 'sndpost'),
+            ('factory_misc', 'default'),
+        ]
+        for table in FACTORY_QUEUE_TABLES:
+            for fetch_key, url_key in factory_slices:
+                try:
+                    tasks = self.db.fetch_tasks(fetch_key, table=table)
+                    self._submit_batch(tasks, url_key, table=table)
+                except Exception as e:
+                    logging.error(
+                        f"Error processing factory queue {table}/{fetch_key}: {str(e)}"
+                    )
+
+    def process_queue(self):
+        self.process_ext_tim_queue()
+        self.process_factory_queues()
 
     def start(self):
-        logging.info("Starting queue processing...")
+        logging.info("Starting queue processing (ext_tim + factory ext_up/ext_up_pro)...")
         while True:
             try:
                 self.process_queue()
