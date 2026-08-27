@@ -2,6 +2,8 @@ import mysql.connector
 import time
 import sys
 import os
+import datetime
+import pytz
 from dotenv import load_dotenv
 
 # -------------------------------------------------
@@ -35,60 +37,199 @@ SUPPORTED_TIMEZONES = {
     'Africa/Cairo': 'Cairo'
 }
 
+VALID_DAYS = ['Saturday', 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']
+
+# ذاكرة مؤقتة لمنع تكرار إدراج التواقيت المكررة خلال نفس الدقيقة
+_processed_cache = {}
+_CACHE_TTL_SECONDS = 600  # الاحتفاظ لمدة 10 دقائق
+
+
+def _clean_expired_cache():
+    now = time.time()
+    expired_keys = [k for k, ts in _processed_cache.items() if now - ts > _CACHE_TTL_SECONDS]
+    for k in expired_keys:
+        del _processed_cache[k]
+
+
+def clean_command(command: str) -> str:
+    if not command:
+        return ''
+    cleaned = command.replace('>', '').replace('<', '')
+    return cleaned.replace('حزف', 'حذف').strip()
+
+
+def get_time_variations(dt: datetime.datetime) -> list:
+    """توليد جميع صيغ الوقت المحتملة لمطابقة حقل times في قاعدة البيانات."""
+    h_24 = dt.hour
+    h_12 = dt.hour % 12 or 12
+    minute = dt.minute
+    am_pm = 'pm' if h_24 >= 12 else 'am'
+    AM_PM = am_pm.upper()
+
+    variations = {
+        f"{h_12:02d}:{minute:02d}{am_pm}",    # '08:00pm'
+        f"{h_12}:{minute:02d}{am_pm}",        # '8:00pm'
+        f"{h_12:02d}:{minute:02d} {am_pm}",   # '08:00 pm'
+        f"{h_12}:{minute:02d} {am_pm}",       # '8:00 pm'
+        f"{h_12:02d}:{minute:02d}{AM_PM}",    # '08:00PM'
+        f"{h_12}:{minute:02d}{AM_PM}",        # '8:00PM'
+        f"{h_12:02d}:{minute:02d} {AM_PM}",   # '08:00 PM'
+        f"{h_12}:{minute:02d} {AM_PM}",       # '8:00 PM'
+    }
+    return list(variations)
+
+
 # -------------------------------------------------
 # 2. دوال التعامل مع قاعدة البيانات
 # -------------------------------------------------
 
-# تم تعديل هذه الدالة لتقبل الاسم المختصر والكامل
-def get_due_schedules(db_cursor, timezone_name_short, timezone_name_full):
+def get_due_one_time_schedules(db_cursor, timezone_name_short, timezone_name_full):
     """
-    جلب المهام التي حان وقت تنفيذها لمنطقة زمنية معينة.
-    يتم البحث باستخدام الاسم المختصر (Aden) والاسم الكامل (Asia/Aden).
+    جلب المهام الفردية (لمرة واحدة) التي حان وقت تنفيذها لمنطقة زمنية معينة من جدول `Schedules`.
     """
-    # الحصول على الوقت الحالي كـ Unix Timestamp
+    # الحصول على الوقت الحالي كـ Unix Timestamp مع هامش أمان 20 ثانية
     current_timestamp = int(time.time()) + 20
 
-    # التعديل: استخدام `IN (%s, %s)` للبحث عن أي من التنسيقين في حقل `timezone_set`
     query = """
         SELECT id, idbot, command 
         FROM `Schedules` 
         WHERE tim <= %s AND timezone_set IN (%s, %s)
     """
     try:
-        # تمرير الـ timestamp، ثم الاسم المختصر، ثم الاسم الكامل
         db_cursor.execute(query, (current_timestamp, timezone_name_short, timezone_name_full))
         return db_cursor.fetchall()
     except mysql.connector.Error as err:
-        print(f"Error fetching schedules for {timezone_name_short}/{timezone_name_full}: {err}", file=sys.stderr)
+        print(f"Error fetching one-time schedules for {timezone_name_short}/{timezone_name_full}: {err}", file=sys.stderr)
         return []
 
-def move_to_execution_table(db_cursor, schedule):
+
+def get_due_recurring_schedules(db_cursor, timezone_name_short, timezone_name_full):
+    """
+    جلب المهام المكررة (حسب الأيام) المستحقة حالياً من جدول `Schedule` (بالمفرد).
+    """
+    try:
+        tz = pytz.timezone(timezone_name_full)
+    except Exception:
+        tz = pytz.timezone('Asia/Aden')
+
+    # حساب الوقت المحلي للمنطقة الزمنية مع هامش أمان 20 ثانية
+    local_dt = datetime.datetime.now(tz) + datetime.timedelta(seconds=20)
+    day_name = local_dt.strftime('%A')
+    if day_name not in VALID_DAYS:
+        return []
+
+    time_variations = get_time_variations(local_dt)
+    placeholders = ', '.join(['%s'] * len(time_variations))
+
+    query = f"""
+        SELECT idkey, idbot, command, botusr, times
+        FROM `Schedule` 
+        WHERE times IN ({placeholders}) 
+          AND timezone_set IN (%s, %s) 
+          AND `{day_name}` = '✅'
+    """
+    params = tuple(time_variations) + (timezone_name_short, timezone_name_full)
+
+    try:
+        db_cursor.execute(query, params)
+        rows = db_cursor.fetchall()
+        due = []
+        minute_bucket = local_dt.strftime('%Y-%m-%d %H:%M')
+
+        for row in rows:
+            idkey = row[0]
+            cache_key = f"rec:{idkey}:{minute_bucket}"
+            if cache_key in _processed_cache:
+                continue
+            due.append((row, cache_key))
+
+        return due
+    except mysql.connector.Error as err:
+        print(f"Error fetching recurring schedules for {timezone_name_short}/{timezone_name_full}: {err}", file=sys.stderr)
+        return []
+
+
+def get_due_feature_tasks(db_cursor, timezone_name_short, timezone_name_full):
+    """
+    جلب مهام المراقبة والرفع التلقائي (timspy / timlft) من جدول `features`.
+    """
+    try:
+        tz = pytz.timezone(timezone_name_full)
+    except Exception:
+        tz = pytz.timezone('Asia/Aden')
+
+    local_dt = datetime.datetime.now(tz) + datetime.timedelta(seconds=20)
+    time_variations = get_time_variations(local_dt)
+    placeholders = ', '.join(['%s'] * len(time_variations))
+    minute_bucket = local_dt.strftime('%Y-%m-%d %H:%M')
+    due = []
+
+    # 1. timspy (spy)
+    try:
+        query_spy = f"""
+            SELECT idbot, timspy FROM `features`
+            WHERE timspy IN ({placeholders}) AND list = 'true' AND spy = '✅'
+        """
+        db_cursor.execute(query_spy, tuple(time_variations))
+        spy_rows = db_cursor.fetchall()
+        for r in spy_rows:
+            idbot = r[0]
+            cache_key = f"feat:spy:{idbot}:{minute_bucket}"
+            if cache_key not in _processed_cache:
+                due.append((idbot, 'spy', cache_key))
+    except mysql.connector.Error:
+        pass
+
+    # 2. timlft (lift)
+    try:
+        query_lift = f"""
+            SELECT idbot, timlft FROM `features`
+            WHERE timlft IN ({placeholders}) AND list = 'true' AND lift = '✅'
+        """
+        db_cursor.execute(query_lift, tuple(time_variations))
+        lift_rows = db_cursor.fetchall()
+        for r in lift_rows:
+            idbot = r[0]
+            cache_key = f"feat:lift:{idbot}:{minute_bucket}"
+            if cache_key not in _processed_cache:
+                due.append((idbot, 'lift', cache_key))
+    except mysql.connector.Error:
+        pass
+
+    return due
+
+
+def move_to_execution_table(db_cursor, idbot, command, count=0):
     """
     إضافة المهمة إلى جدول التنفيذ `ext_tim`.
     """
-    schedule_id, idbot, command = schedule
-
-    # تنظيف الأمر من الرموز غير المرغوب فيها وتصحيح الأخطاء الإملائية
-    command_cleaned = command.replace('>', '').replace('<', '')
-    command_final = command_cleaned.replace('حزف', 'حذف').strip()
-
-    # الوقت الذي سيتم إدراجه في جدول التنفيذ
+    command_final = clean_command(command)
     execution_timestamp = int(time.time()) + 20
 
     query = """
-        INSERT INTO ext_tim (idbot, updated_at, command) 
-        VALUES (%s, %s, %s)
+        INSERT INTO ext_tim (idbot, updated_at, command, Count) 
+        VALUES (%s, %s, %s, %s)
     """
     try:
-        db_cursor.execute(query, (idbot, execution_timestamp, command_final))
+        db_cursor.execute(query, (idbot, execution_timestamp, command_final, count))
         return True
-    except mysql.connector.Error as err:
-        print(f"Error inserting schedule {schedule_id} into ext_tim: {err}", file=sys.stderr)
-        return False
+    except mysql.connector.Error:
+        # المحاولة بدون عمود Count في حال كانت النسخة القديمة من الجدول
+        try:
+            query_fallback = """
+                INSERT INTO ext_tim (idbot, updated_at, command) 
+                VALUES (%s, %s, %s)
+            """
+            db_cursor.execute(query_fallback, (idbot, execution_timestamp, command_final))
+            return True
+        except mysql.connector.Error as err2:
+            print(f"Error inserting command '{command_final}' for bot {idbot} into ext_tim: {err2}", file=sys.stderr)
+            return False
+
 
 def delete_from_schedules(db_cursor, schedule_id):
     """
-    حذف المهمة من الجدول الأصلي `Schedules` بعد نقلها.
+    حذف المهمة الفردية من جدول `Schedules` بعد نقلها إلى جدول التنفيذ.
     """
     query = "DELETE FROM `Schedules` WHERE id = %s"
     try:
@@ -96,67 +237,64 @@ def delete_from_schedules(db_cursor, schedule_id):
     except mysql.connector.Error as err:
         print(f"Error deleting schedule {schedule_id}: {err}", file=sys.stderr)
 
+
 # -------------------------------------------------
 # 3. الدالة الرئيسية للمعالجة
 # -------------------------------------------------
 
 def process_all_schedules():
     """
-    الدالة الرئيسية التي تقوم بتشغيل العملية بأكملها.
+    الدالة الرئيسية التي تقوم بفحص ومعالجة التواقيت الفردية والمكررة والمهام التلقائية ونقلها إلى ext_tim.
     """
-    print("Starting schedule processing...")
+    _clean_expired_cache()
     processed_count = 0
 
     try:
-        # الاتصال بقاعدة البيانات
         conn = mysql.connector.connect(**DB_CONFIG)
         cursor = conn.cursor()
 
-        # المرور على كل منطقة زمنية مدعومة
         for tz_full_name, tz_short_name in SUPPORTED_TIMEZONES.items():
-            
-            # تم تعديل رسالة الطباعة لتظهر كلا الاسمين
-            print(f"Checking schedules for: {tz_short_name} (or {tz_full_name})")
+            # 1. معالجة التواقيت الفردية (Schedules)
+            due_one_time = get_due_one_time_schedules(cursor, tz_short_name, tz_full_name)
+            if due_one_time:
+                for schedule in due_one_time:
+                    schedule_id, idbot, command = schedule
+                    if move_to_execution_table(cursor, idbot, command):
+                        delete_from_schedules(cursor, schedule_id)
+                        processed_count += 1
+                        print(f"  [One-Time] Moved schedule ID {schedule_id} (bot: {idbot}, cmd: '{command}') to ext_tim")
 
-            # التعديل: تمرير كل من الاسم الكامل والمختصر للدالة
-            due_schedules = get_due_schedules(cursor, tz_short_name, tz_full_name)
+            # 2. معالجة التواقيت المكررة (Schedule)
+            due_recurring = get_due_recurring_schedules(cursor, tz_short_name, tz_full_name)
+            if due_recurring:
+                for row, cache_key in due_recurring:
+                    idkey, idbot, command, botusr, times = row
+                    if move_to_execution_table(cursor, idbot, command):
+                        _processed_cache[cache_key] = time.time()
+                        processed_count += 1
+                        print(f"  [Recurring] Moved schedule idkey {idkey} @{botusr} (bot: {idbot}, cmd: '{command}', time: '{times}') to ext_tim")
 
-            if not due_schedules:
-                print(f"-> No due schedules found for {tz_short_name}.")
-                continue
+            # 3. معالجة المهام التلقائية (features: spy / lift)
+            due_features = get_due_feature_tasks(cursor, tz_short_name, tz_full_name)
+            if due_features:
+                for idbot, command, cache_key in due_features:
+                    if move_to_execution_table(cursor, idbot, command):
+                        _processed_cache[cache_key] = time.time()
+                        processed_count += 1
+                        print(f"  [Feature] Moved auto task '{command}' for bot {idbot} to ext_tim")
 
-            print(f"-> Found {len(due_schedules)} due schedule(s) for {tz_short_name}.")
-
-            # معالجة كل مهمة
-            for schedule in due_schedules:
-                schedule_id = schedule[0]
-
-                # 1. انقل المهمة إلى جدول التنفيذ
-                if move_to_execution_table(cursor, schedule):
-                    # 2. إذا نجح النقل، احذفها من الجدول الأصلي
-                    delete_from_schedules(cursor, schedule_id)
-                    print(f"  - Successfully processed and moved schedule ID: {schedule_id}")
-                    processed_count += 1
-                else:
-                    print(f"  - Failed to move schedule ID: {schedule_id}. Skipping delete.", file=sys.stderr)
-
-            # تطبيق التغييرات على قاعدة البيانات لهذه المنطقة الزمنية
-            conn.commit()
+        conn.commit()
 
     except mysql.connector.Error as err:
-        print(f"Database connection error: {err}", file=sys.stderr)
+        print(f"Database connection error in schedules_processor: {err}", file=sys.stderr)
         if 'conn' in locals() and conn.is_connected():
-            conn.rollback() # تراجع عن أي تغييرات لم يتم تطبيقها
+            conn.rollback()
     finally:
-        # إغلاق الاتصال دائمًا في النهاية
         if 'conn' in locals() and conn.is_connected():
             cursor.close()
             conn.close()
-            print(f"\nProcessing finished. Total schedules moved: {processed_count}.")
-            print("Database connection closed.")
 
-# -------------------------------------------------
-# 4. نقطة انطلاق السكريبت
-# -------------------------------------------------
+
 if __name__ == "__main__":
     process_all_schedules()
+
