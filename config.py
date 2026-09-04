@@ -17,6 +17,7 @@ DB_CONFIG = {
     'user': _db_user,
     'password': _db_password,
     'database': _db_name,
+    'connection_timeout': int(os.getenv('DB_CONNECT_TIMEOUT', '10')),
 }
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
@@ -51,6 +52,9 @@ CRON_URL_TEMPLATES = {
 HTTP_TIMEOUT = float(os.getenv('CRON_HTTP_TIMEOUT', '30'))
 HTTP_CONNECT_TIMEOUT = float(os.getenv('CRON_HTTP_CONNECT_TIMEOUT', '5'))
 MAX_CONCURRENT_TASKS = int(os.getenv('MAX_CONCURRENT_TASKS', '5'))
+# mysql.connector cap is 32. Keep spare slots so fetch/delete/log survive a burst.
+DB_POOL_SIZE = min(32, max(int(os.getenv('DB_POOL_SIZE', '16')), MAX_CONCURRENT_TASKS + 6))
+ONE_TIME_BATCH_LIMIT = int(os.getenv('ONE_TIME_BATCH_LIMIT', '80'))
 
 FACTORY_QUEUE_TABLES = (
     'ext_up',

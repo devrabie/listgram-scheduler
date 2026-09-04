@@ -1,3 +1,4 @@
+import logging
 import mysql.connector
 import time
 import sys
@@ -5,6 +6,11 @@ import os
 import datetime
 import pytz
 from dotenv import load_dotenv
+
+try:
+    from config import ONE_TIME_BATCH_LIMIT
+except ImportError:
+    ONE_TIME_BATCH_LIMIT = 80
 
 # -------------------------------------------------
 # 1. الإعدادات والمعلومات الأساسية
@@ -23,6 +29,7 @@ DB_CONFIG = {
     'user': _db_user,
     'password': _db_password,
     'database': _db_name,
+    'connection_timeout': int(os.getenv('DB_CONNECT_TIMEOUT', '10')),
 }
 
 # قائمة المناطق الزمنية وأسماؤها المختصرة والكاملة
@@ -33,6 +40,7 @@ SUPPORTED_TIMEZONES = {
     'Asia/Gaza': 'Gaza',
     'Asia/Damascus': 'Damascus',
     'Asia/Amman': 'Amman',
+    'Asia/Qatar': 'Qatar',
     'Africa/Khartoum': 'Khartoum',
     'Africa/Cairo': 'Cairo'
 }
@@ -83,23 +91,27 @@ def get_time_variations(dt: datetime.datetime) -> list:
 # 2. دوال التعامل مع قاعدة البيانات
 # -------------------------------------------------
 
-def get_due_one_time_schedules(db_cursor, timezone_name_short, timezone_name_full):
+def get_due_one_time_schedules(db_cursor, limit=ONE_TIME_BATCH_LIMIT):
     """
-    جلب المهام الفردية (لمرة واحدة) التي حان وقت تنفيذها لمنطقة زمنية معينة من جدول `Schedules`.
+    One-shot rows store an absolute unix timestamp in `tim`.
+    timezone_set is display metadata only — do not filter on it or rows with
+    empty / unexpected timezone values stay stuck until a process restart.
     """
-    # الحصول على الوقت الحالي كـ Unix Timestamp مع هامش أمان 20 ثانية
     current_timestamp = int(time.time()) + 20
 
     query = """
-        SELECT id, idbot, command 
-        FROM `Schedules` 
-        WHERE tim <= %s AND timezone_set IN (%s, %s)
+        SELECT id, idbot, command
+        FROM `Schedules`
+        WHERE tim <= %s
+        ORDER BY tim ASC
+        LIMIT %s
     """
     try:
-        db_cursor.execute(query, (current_timestamp, timezone_name_short, timezone_name_full))
+        db_cursor.execute(query, (current_timestamp, int(limit)))
         return db_cursor.fetchall()
     except mysql.connector.Error as err:
-        print(f"Error fetching one-time schedules for {timezone_name_short}/{timezone_name_full}: {err}", file=sys.stderr)
+        logging.error("Error fetching due one-time schedules: %s", err)
+        print(f"Error fetching due one-time schedules: {err}", file=sys.stderr)
         return []
 
 
@@ -253,17 +265,22 @@ def process_all_schedules():
         conn = mysql.connector.connect(**DB_CONFIG)
         cursor = conn.cursor()
 
-        for tz_full_name, tz_short_name in SUPPORTED_TIMEZONES.items():
-            # 1. معالجة التواقيت الفردية (Schedules)
-            due_one_time = get_due_one_time_schedules(cursor, tz_short_name, tz_full_name)
-            if due_one_time:
-                for schedule in due_one_time:
-                    schedule_id, idbot, command = schedule
-                    if move_to_execution_table(cursor, idbot, command):
-                        delete_from_schedules(cursor, schedule_id)
-                        processed_count += 1
-                        print(f"  [One-Time] Moved schedule ID {schedule_id} (bot: {idbot}, cmd: '{command}') to ext_tim")
+        # One-shot timestamps are UTC-absolute — process once, not per timezone.
+        due_one_time = get_due_one_time_schedules(cursor)
+        if due_one_time:
+            for schedule in due_one_time:
+                schedule_id, idbot, command = schedule
+                if move_to_execution_table(cursor, idbot, command):
+                    delete_from_schedules(cursor, schedule_id)
+                    processed_count += 1
+                    logging.info(
+                        "[One-Time] Moved schedule ID %s (bot: %s, cmd: %r) to ext_tim",
+                        schedule_id, idbot, command,
+                    )
+                    print(f"  [One-Time] Moved schedule ID {schedule_id} (bot: {idbot}, cmd: '{command}') to ext_tim")
+            conn.commit()
 
+        for tz_full_name, tz_short_name in SUPPORTED_TIMEZONES.items():
             # 2. معالجة التواقيت المكررة (Schedule)
             due_recurring = get_due_recurring_schedules(cursor, tz_short_name, tz_full_name)
             if due_recurring:
@@ -284,8 +301,11 @@ def process_all_schedules():
                         print(f"  [Feature] Moved auto task '{command}' for bot {idbot} to ext_tim")
 
         conn.commit()
+        if processed_count:
+            logging.info("Promoted %s due schedule(s) to ext_tim", processed_count)
 
     except mysql.connector.Error as err:
+        logging.error("Database connection error in schedules_processor: %s", err)
         print(f"Database connection error in schedules_processor: {err}", file=sys.stderr)
         if 'conn' in locals() and conn.is_connected():
             conn.rollback()

@@ -1,8 +1,9 @@
+import time
 import mysql.connector
 from mysql.connector import pooling
 from datetime import datetime
 import logging
-from config import DB_CONFIG, FACTORY_QUEUE_TABLES
+from config import DB_CONFIG, DB_POOL_SIZE, FACTORY_QUEUE_TABLES
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,20 +27,45 @@ class Database:
         try:
             self.pool = pooling.MySQLConnectionPool(
                 pool_name="mypool",
-                pool_size=5,
+                pool_size=DB_POOL_SIZE,
+                pool_reset_session=True,
                 **self.config
             )
-            logging.info("Database connection pool initialized successfully.")
+            logging.info("Database connection pool initialized successfully (size=%s).", DB_POOL_SIZE)
         except mysql.connector.Error as e:
             logging.error(f"Error initializing connection pool: {str(e)}")
             raise
 
     def get_connection(self):
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                connection = self.pool.get_connection()
+                try:
+                    connection.ping(reconnect=True, attempts=2, delay=0)
+                except mysql.connector.Error:
+                    try:
+                        connection.close()
+                    except Exception:
+                        pass
+                    raise
+                return connection
+            except mysql.connector.Error as e:
+                last_error = e
+                logging.error(
+                    f"Error getting connection from pool (attempt {attempt}/3): {e}"
+                )
+                time.sleep(0.2 * attempt)
+        raise last_error
+
+    def _release_connection(self, connection):
+        """Always return a pooled connection, even if it dropped."""
+        if connection is None:
+            return
         try:
-            return self.pool.get_connection()
-        except mysql.connector.Error as e:
-            logging.error(f"Error getting connection from pool: {str(e)}")
-            raise
+            connection.close()
+        except Exception:
+            logging.debug("Error returning connection to pool", exc_info=True)
 
     def close(self):
         """No-op placeholder for shutdown compatibility (pooled connections)."""
@@ -80,9 +106,15 @@ class Database:
                 ('فحص%',),
             )
         if command_type == 'Delist':
+            # Include "احذف 74" one-shot post deletes; exclude bulk-delete commands.
             return (
-                "SELECT * FROM ext_tim WHERE command IN (%s, %s, %s, %s) ORDER BY Count ASC LIMIT 15",
-                ('احذف', 'احذف ', ' احذف', 'حذف'),
+                "SELECT * FROM ext_tim WHERE ("
+                "command IN (%s, %s, %s, %s) OR command LIKE %s OR command LIKE %s"
+                ") AND command NOT IN (%s, %s, %s) ORDER BY Count ASC LIMIT 15",
+                (
+                    'احذف', 'احذف ', ' احذف', 'حذف', 'احذف %', 'حذف %',
+                    'احذف كل المنشورات', 'حذف.الكل', 'حذف.الكل ',
+                ),
             )
         if command_type == 'Opn':
             return (
@@ -114,8 +146,9 @@ class Database:
         if command_type == 'DelPost':
             return (
                 "SELECT * FROM ext_tim WHERE command LIKE %s AND command <> %s AND command <> %s "
-                "AND command <> %s ORDER BY `updated_at` ASC LIMIT 10",
-                ('%احذف%', 'احذف كل المنشورات', 'احذف', 'احذف '),
+                "AND command <> %s AND command NOT LIKE %s AND command NOT LIKE %s "
+                "ORDER BY `updated_at` ASC LIMIT 10",
+                ('%احذف%', 'احذف كل المنشورات', 'احذف', 'احذف ', 'احذف %', 'حذف %'),
             )
         if command_type == 'DeleteAll':
             return (
@@ -184,13 +217,12 @@ class Database:
             logging.error(f"Error fetching tasks for {command_type} from {table}: {str(e)}")
             return []
         finally:
-            if connection and connection.is_connected():
-                connection.close()
+            self._release_connection(connection)
 
     def delete_task(self, task_id, table='ext_tim'):
         if table not in ALLOWED_TASK_TABLES:
             logging.error(f"Refusing delete from disallowed table: {table}")
-            return
+            return False
 
         connection = None
         try:
@@ -200,11 +232,70 @@ class Database:
             connection.commit()
             cursor.close()
             logging.info(f"Task {task_id} deleted successfully from {table}.")
+            return True
         except mysql.connector.Error as e:
             logging.error(f"Error deleting task {task_id} from {table}: {str(e)}")
+            return False
         finally:
-            if connection and connection.is_connected():
-                connection.close()
+            self._release_connection(connection)
+
+    def finalize_task(self, task_id, table, command, idbot, status, duration, error_message=None):
+        """
+        Delete the queue row and write logs/stats on a single connection.
+        Prevents a success burst from taking 3 pool slots per worker.
+        Returns True if the queue row was deleted (or was already gone).
+        """
+        if table not in ALLOWED_TASK_TABLES:
+            logging.error(f"Refusing finalize on disallowed table: {table}")
+            return False
+
+        deleted = False
+        connection = None
+        try:
+            connection = self.get_connection()
+            cursor = connection.cursor()
+            cursor.execute(f"DELETE FROM `{table}` WHERE id = %s", (task_id,))
+            connection.commit()
+            deleted = True
+            now = datetime.now()
+            try:
+                cursor.execute(
+                    """
+                    INSERT INTO execution_logs (command, idbot, status, execution_time, duration, error_message)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    """,
+                    (command, idbot, status, now, duration, error_message),
+                )
+                success = 1 if status == 'success' else 0
+                failure = 1 if status == 'failed' else 0
+                cursor.execute(
+                    """
+                    INSERT INTO bot_stats (idbot, command, success_count, failure_count, total_duration, last_execution)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                        ON DUPLICATE KEY UPDATE
+                                             success_count = success_count + %s,
+                                             failure_count = failure_count + %s,
+                                             total_duration = total_duration + %s,
+                                             last_execution = %s
+                    """,
+                    (
+                        idbot, command, success, failure, duration, now,
+                        success, failure, duration, now,
+                    ),
+                )
+                connection.commit()
+            except mysql.connector.Error as log_err:
+                logging.error(f"Queue row {task_id} deleted but log/stats failed: {log_err}")
+            cursor.close()
+            logging.info(f"Logged execution: {command}, {idbot}, {status}")
+            return True
+        except mysql.connector.Error as e:
+            logging.error(f"Error finalizing task {task_id} from {table}: {e}")
+            if not deleted:
+                return self.delete_task(task_id, table=table)
+            return True
+        finally:
+            self._release_connection(connection)
 
     def log_execution(self, command, idbot, status, duration, error_message=None):
         connection = None
@@ -222,8 +313,7 @@ class Database:
         except mysql.connector.Error as e:
             logging.error(f"Error logging execution: {str(e)}")
         finally:
-            if connection and connection.is_connected():
-                connection.close()
+            self._release_connection(connection)
 
     def update_bot_stats(self, command, idbot, status, duration):
         connection = None
@@ -251,8 +341,7 @@ class Database:
         except mysql.connector.Error as e:
             logging.error(f"Error updating bot stats: {str(e)}")
         finally:
-            if connection and connection.is_connected():
-                connection.close()
+            self._release_connection(connection)
 
     def clean_old_logs(self, days=7):
         connection = None
@@ -268,5 +357,4 @@ class Database:
         except mysql.connector.Error as e:
             logging.error(f"Error cleaning old logs: {str(e)}")
         finally:
-            if connection and connection.is_connected():
-                connection.close()
+            self._release_connection(connection)

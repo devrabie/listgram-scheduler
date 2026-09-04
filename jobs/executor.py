@@ -84,10 +84,8 @@ class Executor:
                     timeout=(HTTP_CONNECT_TIMEOUT, HTTP_TIMEOUT),
                 )
                 if response.status_code == 200:
-                    self.db.delete_task(task_id, table=table)
                     duration = time.time() - start_time
-                    self.db.log_execution(command, idbot, 'success', duration)
-                    self.db.update_bot_stats(command, idbot, 'success', duration)
+                    self.db.finalize_task(task_id, table, command, idbot, 'success', duration)
                     logging.info(
                         f"Command {command} for bot {idbot} executed successfully. Duration: {duration:.2f}s"
                     )
@@ -120,11 +118,21 @@ class Executor:
                 future.result()
             except Exception as e:
                 # After tenacity retries exhausted — drop task to avoid permanent stuck queue
-                self.db.delete_task(task['id'], table=table)
-                logging.info(
-                    f"Deleted failed task {task['id']} for bot {task['idbot']} "
-                    f"from {table} after retries: {e}"
-                )
+                deleted = False
+                for attempt in range(1, 4):
+                    if self.db.delete_task(task['id'], table=table):
+                        deleted = True
+                        break
+                    time.sleep(0.3 * attempt)
+                if deleted:
+                    logging.info(
+                        f"Deleted failed task {task['id']} for bot {task['idbot']} "
+                        f"from {table} after retries: {e}"
+                    )
+                else:
+                    logging.error(
+                        f"Could not delete failed task {task['id']} from {table} after pool retries"
+                    )
                 self.telegram.send_message(
                     f"Deleted task {task['id']} for bot {task['idbot']} "
                     f"from {table} after repeated failures: {e}"
