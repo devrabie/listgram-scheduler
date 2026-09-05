@@ -100,7 +100,7 @@ def get_due_one_time_schedules(db_cursor, limit=ONE_TIME_BATCH_LIMIT):
     current_timestamp = int(time.time()) + 20
 
     query = """
-        SELECT id, idbot, command
+        SELECT id, idbot, command, tim
         FROM `Schedules`
         WHERE tim <= %s
         ORDER BY tim ASC
@@ -211,12 +211,13 @@ def get_due_feature_tasks(db_cursor, timezone_name_short, timezone_name_full):
     return due
 
 
-def move_to_execution_table(db_cursor, idbot, command, count=0):
+def move_to_execution_table(db_cursor, idbot, command, count=0, execution_timestamp=None):
     """
     إضافة المهمة إلى جدول التنفيذ `ext_tim`.
     """
     command_final = clean_command(command)
-    execution_timestamp = int(time.time()) + 20
+    if execution_timestamp is None:
+        execution_timestamp = int(time.time())
 
     query = """
         INSERT INTO ext_tim (idbot, updated_at, command, Count) 
@@ -269,15 +270,15 @@ def process_all_schedules():
         due_one_time = get_due_one_time_schedules(cursor)
         if due_one_time:
             for schedule in due_one_time:
-                schedule_id, idbot, command = schedule
-                if move_to_execution_table(cursor, idbot, command):
+                schedule_id, idbot, command, tim = schedule
+                if move_to_execution_table(cursor, idbot, command, execution_timestamp=tim):
                     delete_from_schedules(cursor, schedule_id)
                     processed_count += 1
                     logging.info(
-                        "[One-Time] Moved schedule ID %s (bot: %s, cmd: %r) to ext_tim",
-                        schedule_id, idbot, command,
+                        "[One-Time] Moved schedule ID %s (bot: %s, cmd: %r) to ext_tim with timestamp %s",
+                        schedule_id, idbot, command, tim,
                     )
-                    print(f"  [One-Time] Moved schedule ID {schedule_id} (bot: {idbot}, cmd: '{command}') to ext_tim")
+                    print(f"  [One-Time] Moved schedule ID {schedule_id} (bot: {idbot}, cmd: '{command}', tim: {tim}) to ext_tim")
             conn.commit()
 
         for tz_full_name, tz_short_name in SUPPORTED_TIMEZONES.items():

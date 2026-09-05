@@ -55,6 +55,8 @@ MAX_CONCURRENT_TASKS = int(os.getenv('MAX_CONCURRENT_TASKS', '5'))
 # mysql.connector cap is 32. Keep spare slots so fetch/delete/log survive a burst.
 DB_POOL_SIZE = min(32, max(int(os.getenv('DB_POOL_SIZE', '16')), MAX_CONCURRENT_TASKS + 6))
 ONE_TIME_BATCH_LIMIT = int(os.getenv('ONE_TIME_BATCH_LIMIT', '80'))
+# Delay between sequential tasks for the SAME bot (prevents lock collisions in bot-factory)
+BOT_COOLDOWN_SECONDS = float(os.getenv('BOT_COOLDOWN_SECONDS', '15.0'))
 
 FACTORY_QUEUE_TABLES = (
     'ext_up',

@@ -15,6 +15,7 @@ from config import (
     HTTP_CONNECT_TIMEOUT,
     MAX_CONCURRENT_TASKS,
     FACTORY_QUEUE_TABLES,
+    BOT_COOLDOWN_SECONDS,
 )
 
 logging.basicConfig(
@@ -48,7 +49,13 @@ class Executor:
             self.executor = ThreadPoolExecutor(max_workers=self.max_concurrent_tasks)
             self.command_urls = CRON_URL_TEMPLATES
             self.last_cleanup = time.time()
-            logging.info("Executor initialized with database and Telegram.")
+            self.bot_cooldown = BOT_COOLDOWN_SECONDS
+            self._bot_lock = threading.Lock()
+            self._active_bots = set()
+            self._bot_last_completed = {}
+            logging.info(
+                f"Executor initialized with database, Telegram, and bot cooldown: {self.bot_cooldown}s."
+            )
         except Exception as e:
             logging.error(f"Failed to initialize Executor: {str(e)}")
             raise
@@ -104,13 +111,89 @@ class Executor:
                 )
                 raise
 
+    def _claim_task_for_bot(self, task) -> bool:
+        """
+        Atomically check and claim execution for a task's bot.
+        Returns True if the task can be dispatched immediately.
+        Returns False if the bot is busy, in cooldown, or scheduled in future.
+        """
+        idbot = task.get('idbot')
+        if not idbot:
+            return True
+
+        now = time.time()
+        # 1. Check if task has a future scheduled execution time
+        updated_at = task.get('updated_at')
+        if updated_at and updated_at > now:
+            logging.debug(
+                f"Task {task.get('id')} for bot {idbot} scheduled for future "
+                f"({updated_at} > {now:.0f}). Skipping."
+            )
+            return False
+
+        with self._bot_lock:
+            # 2. Check if bot is currently running a task
+            if idbot in self._active_bots:
+                logging.info(
+                    f"Bot {idbot} is currently executing another task. "
+                    f"Task {task.get('id')} ({task.get('command')}) deferred."
+                )
+                return False
+
+            # 3. Check cooldown since last task completed
+            last_time = self._bot_last_completed.get(idbot, 0)
+            elapsed = now - last_time
+            if elapsed < self.bot_cooldown:
+                logging.info(
+                    f"Bot {idbot} in cooldown ({elapsed:.1f}s / {self.bot_cooldown}s). "
+                    f"Task {task.get('id')} ({task.get('command')}) deferred."
+                )
+                return False
+
+            # Bot is free! Claim it.
+            self._active_bots.add(idbot)
+            return True
+
+    def _release_bot(self, idbot):
+        """Release the bot lock and record completion timestamp for cooldown."""
+        if not idbot:
+            return
+        with self._bot_lock:
+            self._active_bots.discard(idbot)
+            self._bot_last_completed[idbot] = time.time()
+
+    def _run_task_wrapper(self, task, command_type, table):
+        """Wrapper ensuring the bot lock is released and cooldown recorded even on errors."""
+        idbot = task.get('idbot')
+        try:
+            return self.execute_command(task, command_type, table)
+        finally:
+            self._release_bot(idbot)
+
+    def _clean_old_bot_cooldowns(self):
+        """Prune tracking timestamps older than 1 hour to prevent memory growth."""
+        cutoff = time.time() - 3600
+        with self._bot_lock:
+            self._bot_last_completed = {
+                b: ts for b, ts in self._bot_last_completed.items() if ts > cutoff
+            }
+
     def _submit_batch(self, tasks, command_type, table='ext_tim'):
         if not tasks:
             return
-        logging.info(f"Processing {len(tasks)} tasks for {command_type} from {table}")
+
+        claimable_tasks = []
+        for task in tasks:
+            if self._claim_task_for_bot(task):
+                claimable_tasks.append(task)
+
+        if not claimable_tasks:
+            return
+
+        logging.info(f"Processing {len(claimable_tasks)} tasks for {command_type} from {table}")
         future_map = {
-            self.executor.submit(self.execute_command, task, command_type, table): task
-            for task in tasks
+            self.executor.submit(self._run_task_wrapper, task, command_type, table): task
+            for task in claimable_tasks
         }
         for future in as_completed(future_map):
             task = future_map[future]
@@ -186,6 +269,7 @@ class Executor:
                 current_time = time.time()
                 if current_time - self.last_cleanup >= 24 * 3600:
                     self.db.clean_old_logs(days=7)
+                    self._clean_old_bot_cooldowns()
                     self.last_cleanup = current_time
                 logging.debug("Queue processed, waiting 10 seconds...")
                 time.sleep(10)
