@@ -13,6 +13,14 @@ logging.basicConfig(
 )
 
 
+
+def _safe_cleanup_disabled_bots():
+    try:
+        logging.info("Running disabled bots 24h cleanup...")
+        os.system("php /var/www/list.listgram.org/LestaSrc/scripts/cron_cleanup_disabled_bots.php >> /var/www/logs/bot_lifecycle.log 2>&1")
+    except Exception:
+        logging.exception("cleanup_disabled_bots failed")
+
 def _safe_process_all_schedules():
     try:
         process_all_schedules()
@@ -36,6 +44,15 @@ def main():
         max_instances=1,
         coalesce=True,
         misfire_grace_time=120,
+        next_run_time=datetime.now(),
+    )
+    scheduler.add_job(
+        _safe_cleanup_disabled_bots,
+        'interval',
+        hours=1,
+        id='cleanup_disabled_bots',
+        replace_existing=True,
+        coalesce=True,
         next_run_time=datetime.now(),
     )
     scheduler.start()

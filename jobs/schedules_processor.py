@@ -100,10 +100,11 @@ def get_due_one_time_schedules(db_cursor, limit=ONE_TIME_BATCH_LIMIT):
     current_timestamp = int(time.time()) + 20
 
     query = """
-        SELECT id, idbot, command, tim
-        FROM `Schedules`
-        WHERE tim <= %s
-        ORDER BY tim ASC
+        SELECT s.id, s.idbot, s.command, s.tim
+        FROM `Schedules` s
+        JOIN `bots` b ON b.bot_id = s.idbot
+        WHERE s.tim <= %s AND b.status = 'active' AND b.timers_active = 1
+        ORDER BY s.tim ASC
         LIMIT %s
     """
     try:
@@ -134,11 +135,14 @@ def get_due_recurring_schedules(db_cursor, timezone_name_short, timezone_name_fu
     placeholders = ', '.join(['%s'] * len(time_variations))
 
     query = f"""
-        SELECT idkey, idbot, command, botusr, times
-        FROM `Schedule` 
-        WHERE times IN ({placeholders}) 
-          AND timezone_set IN (%s, %s) 
-          AND `{day_name}` = '✅'
+        SELECT sc.idkey, sc.idbot, sc.command, sc.botusr, sc.times
+        FROM `Schedule` sc
+        JOIN `bots` b ON b.bot_id = sc.idbot
+        WHERE sc.times IN ({placeholders}) 
+          AND sc.timezone_set IN (%s, %s) 
+          AND sc.`{day_name}` = '✅'
+          AND b.status = 'active'
+          AND b.timers_active = 1
     """
     params = tuple(time_variations) + (timezone_name_short, timezone_name_full)
 
@@ -179,8 +183,14 @@ def get_due_feature_tasks(db_cursor, timezone_name_short, timezone_name_full):
     # 1. timspy (spy)
     try:
         query_spy = f"""
-            SELECT idbot, timspy FROM `features`
-            WHERE timspy IN ({placeholders}) AND list = 'true' AND spy = '✅'
+            SELECT f.idbot, f.timspy 
+            FROM `features` f
+            JOIN `bots` b ON b.bot_id = f.idbot
+            WHERE f.timspy IN ({placeholders}) 
+              AND f.list = 'true' 
+              AND f.spy = '✅'
+              AND b.status = 'active'
+              AND b.timers_active = 1
         """
         db_cursor.execute(query_spy, tuple(time_variations))
         spy_rows = db_cursor.fetchall()
@@ -195,8 +205,14 @@ def get_due_feature_tasks(db_cursor, timezone_name_short, timezone_name_full):
     # 2. timlft (lift)
     try:
         query_lift = f"""
-            SELECT idbot, timlft FROM `features`
-            WHERE timlft IN ({placeholders}) AND list = 'true' AND lift = '✅'
+            SELECT f.idbot, f.timlft 
+            FROM `features` f
+            JOIN `bots` b ON b.bot_id = f.idbot
+            WHERE f.timlft IN ({placeholders}) 
+              AND f.list = 'true' 
+              AND f.lift = '✅'
+              AND b.status = 'active'
+              AND b.timers_active = 1
         """
         db_cursor.execute(query_lift, tuple(time_variations))
         lift_rows = db_cursor.fetchall()
